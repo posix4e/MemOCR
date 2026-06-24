@@ -74,6 +74,7 @@ def get_pred(data, args, out_file):
         raise ValueError
     coros = []
     all_memory_usage = []
+    energy_stats = {}
     if args.n_proc == 1:
         print("Processing data in single process")
         outputs = []
@@ -98,9 +99,13 @@ def get_pred(data, args, out_file):
             all_memory_usage.append(memory_usage)
             coros.append(coro)
         from utils.aio import async_main, close_async_client
+        from utils.energy import EnergyMeter, summarize as energy_summarize
         import uvloop
-        outputs = uvloop.run(async_main(coros, args.n_proc))
-        uvloop.run(async_main([close_async_client()]))
+        with EnergyMeter() as energy_meter:
+            outputs = uvloop.run(async_main(coros, args.n_proc))
+            uvloop.run(async_main([close_async_client()]))
+        energy_stats = energy_meter.result()
+        print(energy_summarize(energy_stats))
     from collections import defaultdict
     scores = defaultdict(list)
     fout = open(out_file, 'w' if args.force else 'a', encoding='utf-8')
@@ -176,12 +181,44 @@ def get_pred(data, args, out_file):
     metric_scores['average_memory'] = round(sum(all_memory_usage) / len(all_memory_usage), 6)
     metric_scores['retrieval_time'] = round(average_performance_metrics.get('retrieval_time', 0), 6)
     metric_scores['corpus_memory_kb'] = round(average_performance_metrics.get('corpus_memory', 0)/1024, 6)
+
+    # --- Energy / intelligence-per-joule (see utils/energy.py) ---
+    # Amortized: queries run concurrently against a batched server, so per-query
+    # power cannot be isolated. We divide total run energy by answered queries.
+    n_answered = len(scores['em'])
+    if energy_stats.get('measured') and n_answered > 0:
+        def _per_answer(j):
+            return round(j / n_answered, 3) if j is not None else None
+        metric_scores['energy_run_seconds'] = round(energy_stats.get('duration_s') or 0, 3)
+        metric_scores['mean_total_watts'] = round(energy_stats.get('mean_total_watts') or 0, 2)
+        metric_scores['joules_per_answer'] = _per_answer(energy_stats.get('total_joules'))
+        metric_scores['gpu_joules_per_answer'] = _per_answer(energy_stats.get('gpu_joules'))
+        metric_scores['cpu_joules_per_answer'] = _per_answer(energy_stats.get('cpu_joules'))
+        jpa = metric_scores['joules_per_answer']
+        if jpa:
+            em_frac = sum(scores['em']) / len(scores['em'])
+            subem_frac = sum(scores['sub_em']) / len(scores['sub_em'])
+            # "intelligence per joule": correct answers per kJ (higher is better)
+            metric_scores['ipj_em_per_kj'] = round(em_frac / jpa * 1000, 4)
+            metric_scores['ipj_subem_per_kj'] = round(subem_frac / jpa * 1000, 4)
+        print(f"Joules/answer: {metric_scores.get('joules_per_answer')} "
+              f"(gpu={metric_scores.get('gpu_joules_per_answer')}, "
+              f"cpu={metric_scores.get('cpu_joules_per_answer')}) | "
+              f"IPJ(em/kJ)={metric_scores.get('ipj_em_per_kj')}")
+
     print(f"Average time: {metric_scores['time_per_item']}")
     print(f"Average memory: {sum(all_memory_usage) / len(all_memory_usage)} MB")
     metric_fout.write(json.dumps(metric_scores, ensure_ascii=False, indent=4) + '\n')
     
     # Prepare overall readout line
-    overall_readout_fout.write(f"{os.path.basename(os.path.dirname(out_file))}_MemBudget{MAX_PIXELS_28_28}\t{metric_scores['f1']}\t{metric_scores['em']}\t{metric_scores['sub_em']}\ttime={metric_scores['time_per_item']}s\tmemory={metric_scores['average_memory']}MB,retrieval_time={metric_scores['retrieval_time']}s,corpus_memory={metric_scores['corpus_memory_kb']}KB\n")
+    energy_readout = ""
+    if 'joules_per_answer' in metric_scores:
+        energy_readout = (f",joules_per_answer={metric_scores['joules_per_answer']}"
+                          f",gpu_jpa={metric_scores.get('gpu_joules_per_answer')}"
+                          f",cpu_jpa={metric_scores.get('cpu_joules_per_answer')}"
+                          f",ipj_em_per_kj={metric_scores.get('ipj_em_per_kj')}"
+                          f",mean_watts={metric_scores.get('mean_total_watts')}")
+    overall_readout_fout.write(f"{os.path.basename(os.path.dirname(out_file))}_MemBudget{MAX_PIXELS_28_28}\t{metric_scores['f1']}\t{metric_scores['em']}\t{metric_scores['sub_em']}\ttime={metric_scores['time_per_item']}s\tmemory={metric_scores['average_memory']}MB,retrieval_time={metric_scores['retrieval_time']}s,corpus_memory={metric_scores['corpus_memory_kb']}KB{energy_readout}\n")
     
     print(f"Total: {len(data)}")
     print(f"Max image pixels: {MAX_PIXELS_28_28}")
